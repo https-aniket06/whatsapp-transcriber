@@ -60,11 +60,13 @@ class AgentCopyTests(unittest.TestCase):
     def setUp(self):
         self.zone = os.environ.get("TZ")
         os.environ["TZ"] = "UTC"
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.db = sqlite3.connect(self.root / "jobs.sqlite")
+        self.addCleanup(self.db.close)
         self.db.execute("CREATE TABLE jobs (key TEXT PRIMARY KEY, message TEXT, state TEXT, output TEXT, completed_at REAL)")
         self.db.execute("CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL)")
 
@@ -73,7 +75,8 @@ class AgentCopyTests(unittest.TestCase):
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = self.zone
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
 
     def add(self, key, message, body, header=True):
         path = self.root / (key.replace(":", "_") + ".txt")

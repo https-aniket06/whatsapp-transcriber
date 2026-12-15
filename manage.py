@@ -10,15 +10,16 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from platform_utils import default_data_dir
 from transcriber import Queue, execute, stop_process
 
 
 LABEL = "com.aniketparida.whatsapp-transcriber"
 RUNTIME = Path.home() / ".local/share/whatsapp-transcriber"
-DATA = Path.home() / "Library/Application Support/WhatsAppTranscriber"
+DATA = default_data_dir()
 CONFIG = RUNTIME / "config.json"
 PLIST = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-TARGET = f"gui/{os.getuid()}/{LABEL}"
+TARGET = f"gui/{os.getuid()}/{LABEL}" if hasattr(os, "getuid") else LABEL
 
 
 def install():

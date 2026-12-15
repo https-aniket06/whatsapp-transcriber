@@ -70,11 +70,12 @@ def file_fingerprint(output, output_root):
 
 
 def transcript_body(raw):
-    header, separator, body = raw.partition("\n\n")
+    normalized = raw.replace("\r\n", "\n")
+    header, separator, body = normalized.partition("\n\n")
     lines = header.split("\n")
     if separator and len(lines) == 4 and all(line.startswith(prefix) for line, prefix in zip(lines, ("Chat: ", "Sender: ", "Received: ", "Message: "))):
         return body
-    return raw
+    return normalized
 
 
 def read_transcript_body(output, output_root):

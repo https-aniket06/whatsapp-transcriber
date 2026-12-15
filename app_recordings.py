@@ -1,7 +1,6 @@
 import array
 import contextlib
 import difflib
-import fcntl
 import json
 import math
 import re
@@ -13,6 +12,7 @@ import wave
 from pathlib import Path
 
 import transcriber
+from platform_utils import exclusive_lock
 
 
 class CaptureError(ValueError):
@@ -66,12 +66,11 @@ def list_recordings(data):
             manifest = manifest_for(folder)
             state = manifest.get("state")
             if state == "processing":
-                with fixed_file(folder, "processing.lock").open("a") as lock:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with exclusive_lock(fixed_file(folder, "processing.lock"), blocking=False):
                         state = "ready"
-                    except BlockingIOError:
-                        pass
+                except BlockingIOError:
+                    pass
             recordings.append({"id": entry.name, "state": state, "error": manifest.get("error"), "capture_error": manifest.get("capture_error"), "started_at": manifest.get("started_at", "")})
         except (ValueError, OSError):
             continue
@@ -206,53 +205,55 @@ def process_recording(config, identifier, processor=None):
         row = queue.connection.execute("SELECT output FROM jobs WHERE key=? AND state='complete'", (key,)).fetchone()
         if row and not folder.exists():
             return {"id": identifier, "job_id": key, "output": row[0]}
-        with fixed_file(folder, "processing.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("Recording is already being processed.") from None
-            manifest = manifest_for(folder)
-            if manifest.get("state") not in ("ready", "processing", "failed"):
-                raise ValueError("Stop recording before transcription.")
-            try:
-                if transcriber.STOP.is_set():
-                    raise InterruptedError("Operation cancelled.")
-                transcriber.timestamp(manifest["started_at"])
-                contact = call_contact(config, manifest["started_at"])
-                message = {"source": "call", "chat_jid": "local-calls@local", "chat_name": contact["name"] if contact else "WhatsApp", "msg_id": identifier.lower(), "timestamp": manifest["started_at"], "duration": manifest.get("duration"), "sender": "Call participants", "call_media": contact["media"] if contact else "audio"}
-                if contact:
-                    message["contact_jid"] = contact["jid"]
-                destination = transcriber.output_path(config["output"], message)
-                manifest.update(state="processing", error=None)
-                transcriber.atomic_text(folder / "manifest.json", json.dumps(manifest))
-                row = queue.connection.execute("SELECT output FROM jobs WHERE key=? AND state='complete'", (key,)).fetchone()
-                if row:
-                    destination = Path(row[0])
-                elif not destination.is_file() or destination.stat().st_size == 0:
-                    tracks = read_tracks(folder, manifest)
-                    processor = processor or transcriber.Processor(config)
-                    caller = speech_segments(processor, *tracks["remote"], contact["name"] if contact else "Caller")
-                    me = speech_segments(processor, *tracks["microphone"], "Me")
-                    body = speaker_transcript(caller, me)
-                    if not body:
-                        raise ValueError("No speech was recognized in this call. The recording is saved; retry when ready.")
-                    header = f"Chat: {message['chat_name']}\nSender: Call participants\nReceived: {message['timestamp']}\nMessage: {identifier}\n\n"
-                    transcriber.atomic_text(destination, header + body + "\n")
-                if not destination.is_file() or destination.stat().st_size == 0:
-                    raise ValueError("Call transcript was not saved.")
-                with queue.connection:
-                    queue.connection.execute("INSERT OR IGNORE INTO jobs(key,message,state,output,completed_at) VALUES (?,?,'complete',?,?)", (key, json.dumps(message), str(destination), time.time()))
-                for name in ("remote.wav", "microphone.wav", "manifest.json"):
-                    fixed_file(folder, name).unlink(missing_ok=True)
+        try:
+            with exclusive_lock(fixed_file(folder, "processing.lock"), blocking=False):
+                manifest = manifest_for(folder)
+                if manifest.get("state") not in ("ready", "processing", "failed"):
+                    raise ValueError("Stop recording before transcription.")
+                try:
+                    if transcriber.STOP.is_set():
+                        raise InterruptedError("Operation cancelled.")
+                    transcriber.timestamp(manifest["started_at"])
+                    contact = call_contact(config, manifest["started_at"])
+                    message = {"source": "call", "chat_jid": "local-calls@local", "chat_name": contact["name"] if contact else "WhatsApp", "msg_id": identifier.lower(), "timestamp": manifest["started_at"], "duration": manifest.get("duration"), "sender": "Call participants", "call_media": contact["media"] if contact else "audio"}
+                    if contact:
+                        message["contact_jid"] = contact["jid"]
+                    destination = transcriber.output_path(config["output"], message)
+                    manifest.update(state="processing", error=None)
+                    transcriber.atomic_text(folder / "manifest.json", json.dumps(manifest))
+                    row = queue.connection.execute("SELECT output FROM jobs WHERE key=? AND state='complete'", (key,)).fetchone()
+                    if row:
+                        destination = Path(row[0])
+                    elif not destination.is_file() or destination.stat().st_size == 0:
+                        tracks = read_tracks(folder, manifest)
+                        processor = processor or transcriber.Processor(config)
+                        caller = speech_segments(processor, *tracks["remote"], contact["name"] if contact else "Caller")
+                        me = speech_segments(processor, *tracks["microphone"], "Me")
+                        body = speaker_transcript(caller, me)
+                        if not body:
+                            raise ValueError("No speech was recognized in this call. The recording is saved; retry when ready.")
+                        header = f"Chat: {message['chat_name']}\nSender: Call participants\nReceived: {message['timestamp']}\nMessage: {identifier}\n\n"
+                        transcriber.atomic_text(destination, header + body + "\n")
+                    if not destination.is_file() or destination.stat().st_size == 0:
+                        raise ValueError("Call transcript was not saved.")
+                    with queue.connection:
+                        queue.connection.execute("INSERT OR IGNORE INTO jobs(key,message,state,output,completed_at) VALUES (?,?,'complete',?,?)", (key, json.dumps(message), str(destination), time.time()))
+                    for name in ("remote.wav", "microphone.wav", "manifest.json"):
+                        fixed_file(folder, name).unlink(missing_ok=True)
+                    cleanup_folder = True
+                except Exception as error:
+                    if isinstance(error, CaptureError):
+                        manifest["capture_error"] = str(error)
+                    manifest.update(state="failed", error=str(error)[-2000:])
+                    transcriber.atomic_text(folder / "manifest.json", json.dumps(manifest))
+                    raise
+        except BlockingIOError:
+            raise ValueError("Recording is already being processed.") from None
+        if cleanup_folder:
+            with contextlib.suppress(OSError):
                 fixed_file(folder, "processing.lock").unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    folder.rmdir()
-                return {"id": identifier, "job_id": key, "output": str(destination)}
-            except Exception as error:
-                if isinstance(error, CaptureError):
-                    manifest["capture_error"] = str(error)
-                manifest.update(state="failed", error=str(error)[-2000:])
-                transcriber.atomic_text(folder / "manifest.json", json.dumps(manifest))
-                raise
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        return {"id": identifier, "job_id": key, "output": str(destination)}
     finally:
         queue.close()

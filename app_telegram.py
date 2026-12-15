@@ -1,4 +1,3 @@
-import fcntl
 import http.client
 import json
 import re
@@ -10,6 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from app_summaries import read_transcript_body
+from platform_utils import exclusive_lock
 from transcriber import atomic_text
 
 
@@ -102,8 +102,7 @@ def telegram_chat_id(data):
 
 @contextmanager
 def settings_lock(data):
-    with (data / "telegram-config.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_lock(data / "telegram-config.lock", blocking=True):
         yield
 
 
@@ -267,11 +266,12 @@ class DeliveryQueue:
 
 
 def run_delivery(data, output, stop, report):
-    with (data / "telegram-worker.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise TelegramError("Telegram delivery is already running.") from None
+    try:
+        lock_ctx = exclusive_lock(data / "telegram-worker.lock", blocking=False)
+        lock_ctx.__enter__()
+    except BlockingIOError:
+        raise TelegramError("Telegram delivery is already running.") from None
+    try:
         delay = 5
         status = None
         with closing(DeliveryQueue(data, output)) as queue:
@@ -291,3 +291,5 @@ def run_delivery(data, output, stop, report):
                         report(status)
                     stop.wait(max(delay, getattr(error, "retry_after", 0)))
                     delay = min(300, 2 * delay)
+    finally:
+        lock_ctx.__exit__(None, None, None)

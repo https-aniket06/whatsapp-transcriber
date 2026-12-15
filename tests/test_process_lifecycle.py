@@ -10,6 +10,7 @@ from transcriber import stop_process
 
 
 class ProcessLifecycleTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "POSIX process group test")
     def test_zombie_only_group_does_not_abort_shutdown_before_reaping(self):
         process = Mock(pid=2**30)
         process.poll.return_value = 0
@@ -17,6 +18,7 @@ class ProcessLifecycleTests(unittest.TestCase):
             stop_process(process)
         process.wait.assert_called_once()
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX process group test")
     def test_stubborn_descendant_is_stopped_after_group_leader_exits(self):
         code = """import os,signal,time
 pid=os.fork()
@@ -40,3 +42,14 @@ while True:
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             process.stdout.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows process termination test")
+    def test_stop_process_terminates_child_on_windows(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            stop_process(process)
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()

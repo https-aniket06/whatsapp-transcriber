@@ -20,9 +20,12 @@ class ArchiveFixture(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(os.environ, {"TZ": "UTC"})
         patcher.start()
-        self.addCleanup(time.tzset)
-        self.addCleanup(patcher.stop)
-        time.tzset()
+        if hasattr(time, "tzset"):
+            self.addCleanup(time.tzset)
+            self.addCleanup(patcher.stop)
+            time.tzset()
+        else:
+            self.addCleanup(patcher.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.data = Path(folder.name) / "data"

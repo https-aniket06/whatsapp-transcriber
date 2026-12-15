@@ -8,6 +8,7 @@ from pathlib import Path
 from app_history import (block_header, completed_jobs, contact_key, contact_name, epoch, load_lid_map, message_kind,
                          needs_lid_map, open_jobs, people, read_body)
 from app_summaries import project_summary
+from platform_utils import default_data_dir
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "whatsapp-transcriber", "version": "0.1.0"}
@@ -319,7 +320,7 @@ def serve(archive, source=sys.stdin, sink=sys.stdout):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="MCP server exposing local WhatsApp Transcriber transcripts")
-    parser.add_argument("--data-root", default=str(Path.home() / "Library/Application Support/WhatsAppTranscriber"))
+    parser.add_argument("--data-root", default=str(default_data_dir()))
     serve(Archive(Path(parser.parse_args(argv).data_root).expanduser()))
 
 

@@ -1,4 +1,3 @@
-import fcntl
 import hashlib
 import json
 import os
@@ -6,6 +5,7 @@ import shutil
 import selectors
 import sqlite3
 import subprocess
+import sys
 import time
 import threading
 import tempfile
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from platform_utils import default_data_dir, is_pid_alive, lock_file_obj, unlock_file_obj
 from transcriber import Queue, atomic_text, execute, start_process, stop_process
 from app_history import completed_jobs, contact_key, load_lid_map, message_kind, needs_lid_map, notes_before, people
 from app_summaries import display_title, project_summary, read_settings, has_summaries, transcript_body
@@ -42,7 +43,9 @@ class Paths:
     def current(cls, tools, data=None):
         if data is not None:
             return cls(Path(data).expanduser().resolve(), Path(tools).resolve())
-        return cls(Path.home() / "Library/Application Support/WhatsAppTranscriber", Path(tools).resolve(),
+        if sys.platform == "win32":
+            return cls(default_data_dir(), Path(tools).resolve(), isolated=False)
+        return cls(default_data_dir(), Path(tools).resolve(),
                    Path.home() / ".local/share/whatsapp-transcriber/config.json",
                    Path.home() / "Library/LaunchAgents" / (LEGACY_LABEL + ".plist"), False)
 
@@ -169,9 +172,8 @@ def snapshot(paths, auth_probe=auth_status):
         state["authentication_error"] = "WhatsApp status is temporarily unavailable."
     runtime = read_json(paths.data / "runtime.json", {})
     try:
-        if not runtime.get("pid"):
+        if not runtime.get("pid") or not is_pid_alive(int(runtime["pid"])):
             raise ProcessLookupError()
-        os.kill(int(runtime["pid"]), 0)
         alive = time.time() - runtime.get("heartbeat", 0) < 30
     except (OSError, ValueError):
         alive = False
@@ -221,6 +223,29 @@ def watch_parent(stream, stop, done=None):
             pass
         stop()
         return
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.windll.kernel32
+        handle = msvcrt.get_osfhandle(descriptor)
+        avail = ctypes.c_ulong()
+        while done is None or not done.is_set():
+            ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok:
+                err = kernel32.GetLastError()
+                if err == 109:  # ERROR_BROKEN_PIPE (parent closed write end)
+                    stop()
+                    return
+                if not os.read(descriptor, 8192):
+                    stop()
+                    return
+            elif avail.value > 0:
+                if not os.read(descriptor, min(avail.value, 8192)):
+                    stop()
+                    return
+            else:
+                time.sleep(0.05)
+        return
     with selectors.DefaultSelector() as selector:
         selector.register(descriptor, selectors.EVENT_READ)
         while done is None or not done.is_set():
@@ -245,7 +270,7 @@ class Migration:
     def __init__(self, paths, stop=None, start=None, active=None, cancelled=None):
         self.paths = paths
         self.journal = paths.data / "migration.json"
-        self.target = f"gui/{os.getuid()}/{LEGACY_LABEL}"
+        self.target = f"gui/{os.getuid()}/{LEGACY_LABEL}" if hasattr(os, "getuid") else LEGACY_LABEL
         self.stop = stop or self.stop_legacy
         self.start = start or self.start_legacy
         self.active = active or self.legacy_active
@@ -256,6 +281,8 @@ class Migration:
             raise InterruptedError("Takeover cancelled.")
 
     def legacy_active(self):
+        if sys.platform == "win32":
+            return False
         return self.launchctl(["print", self.target], timeout=5, check=False) == 0
 
     def launchctl(self, arguments, timeout=20, check=True):
@@ -306,28 +333,31 @@ class Migration:
         try:
             self.stop()
             self.check_cancelled()
-            with (paths.data / "worker.lock").open("a") as lock:
+            with (paths.data / "worker.lock").open("a+b") as lock:
                 deadline = time.monotonic() + 15
                 while True:
                     self.check_cancelled()
                     try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_file_obj(lock, blocking=False)
                         break
                     except BlockingIOError:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("The previous receiver is still stopping. Please retry.")
                         time.sleep(0.2)
-                for source in (paths.data / "jobs.sqlite", Path(read_json(paths.config)["store"]) / "session.db",
-                               Path(read_json(paths.config)["store"]) / "wacli.db"):
-                    if source.exists():
-                        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as origin, closing(sqlite3.connect(backup / source.name)) as destination:
-                            deadline = time.monotonic() + 10
-                            def progress(*_):
-                                self.check_cancelled()
-                                if time.monotonic() > deadline:
-                                    raise TimeoutError("The previous receiver database is busy. Please retry.")
-                            origin.backup(destination, pages=256, progress=progress, sleep=0.05)
-                    self.check_cancelled()
+                try:
+                    for source in (paths.data / "jobs.sqlite", Path(read_json(paths.config)["store"]) / "session.db",
+                                   Path(read_json(paths.config)["store"]) / "wacli.db"):
+                        if source.exists():
+                            with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as origin, closing(sqlite3.connect(backup / source.name)) as destination:
+                                deadline = time.monotonic() + 10
+                                def progress(*_):
+                                    self.check_cancelled()
+                                    if time.monotonic() > deadline:
+                                        raise TimeoutError("The previous receiver database is busy. Please retry.")
+                                origin.backup(destination, pages=256, progress=progress, sleep=0.05)
+                        self.check_cancelled()
+                finally:
+                    unlock_file_obj(lock)
                 shutil.copy2(paths.legacy_plist, backup / "legacy-agent.plist")
                 self.check_cancelled()
                 paths.legacy_plist.unlink()

@@ -1,7 +1,6 @@
 import hashlib
 import argparse
 import contextlib
-import fcntl
 import json
 import logging
 import logging.handlers
@@ -11,6 +10,7 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app_summaries import migrate_summaries
+from platform_utils import exclusive_lock, lock_file_obj, start_subprocess_kwargs, stop_process_tree, unlock_file_obj
 
 
 def timestamp(value):
@@ -47,17 +48,18 @@ def atomic_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if sys.platform != "win32":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -344,18 +346,21 @@ def group_alive(pid):
 
 
 def stop_process(process):
-    process.poll()
-    if group_alive(process.pid):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGTERM)
-        deadline = time.monotonic() + 5
-        while group_alive(process.pid) and time.monotonic() < deadline:
-            process.poll()
-            time.sleep(0.02)
+    if sys.platform == "win32":
+        stop_process_tree(process)
+    else:
+        process.poll()
         if group_alive(process.pid):
             with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
+                os.killpg(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            while group_alive(process.pid) and time.monotonic() < deadline:
+                process.poll()
+                time.sleep(0.02)
+            if group_alive(process.pid):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
     with PROCESS_LOCK:
         OWNED_PROCESSES.pop(process.pid, None)
     if PROCESS_EVENT:
@@ -363,7 +368,7 @@ def stop_process(process):
 
 
 def execute(arguments, timeout):
-    process = start_process(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    process = start_process(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **start_subprocess_kwargs())
     deadline = time.monotonic() + timeout
     try:
         while True:
@@ -409,19 +414,22 @@ class Processor:
             ], 120)
             if wav.stat().st_size > 120000000:
                 raise ValueError("Decoded audio exceeds 120 MB")
-            with (Path(self.config["data"]) / "whisper.lock").open("a") as lock:
+            with (Path(self.config["data"]) / "whisper.lock").open("a+b") as lock:
                 while True:
                     if STOP.is_set():
                         raise InterruptedError("Operation cancelled.")
                     try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_file_obj(lock, blocking=False)
                         break
                     except BlockingIOError:
                         STOP.wait(0.1)
-                self.command([
-                    self.config["whisper"], "-m", self.config["model"], "-f", str(wav),
-                    "-l", "auto", "-t", "4", *options, "-of", str(base), "-np"
-                ], 1800)
+                try:
+                    self.command([
+                        self.config["whisper"], "-m", self.config["model"], "-f", str(wav),
+                        "-l", "auto", "-t", "4", *options, "-of", str(base), "-np"
+                    ], 1800)
+                finally:
+                    unlock_file_obj(lock)
             return read(base)
 
     def transcribe(self, source, destination, header="", publish=None):
@@ -551,44 +559,43 @@ def notify(config, event):
 def run(config):
     os.umask(0o077)
     data = Path(config["data"])
-    with (data / "worker.lock").open("a") as lock_file:
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("Transcriber already running")
-        notify(config, {"event": "ownership"})
-        handler = logging.handlers.RotatingFileHandler(data / "transcriber.log", maxBytes=2_000_000, backupCount=3)
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[handler])
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, lambda *_: STOP.set())
-        mutation_lock = threading.Lock()
-        sync = Sync(config)
-        client = Wacli(config, before_recovery=sync.stop, mutation_lock=mutation_lock)
-        queue = Queue(data / "jobs.sqlite", config["start_time"])
-        thread = threading.Thread(target=worker, args=(config, mutation_lock))
-        thread.start()
-        notify(config, {"event": "ready", "pid": os.getpid()})
-        try:
-            while not STOP.is_set():
-                if not thread.is_alive():
-                    raise RuntimeError("The transcription worker stopped unexpectedly.")
-                if sync.pairing_needed.exists():
-                    sync.stop()
-                    STOP.wait(30)
-                    continue
-                try:
-                    client.collect(queue)
-                    sync.start()
-                    client.resolve(queue, time.time())
-                except Exception as error:
-                    logging.warning("Capture will retry: %s", str(error)[-500:])
-                    sync.start()
-                STOP.wait(10)
-        finally:
-            STOP.set()
-            sync.stop()
-            thread.join()
-            queue.close()
+    try:
+        with exclusive_lock(data / "worker.lock", blocking=False):
+            notify(config, {"event": "ownership"})
+            handler = logging.handlers.RotatingFileHandler(data / "transcriber.log", maxBytes=2_000_000, backupCount=3)
+            logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[handler])
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, lambda *_: STOP.set())
+            mutation_lock = threading.Lock()
+            sync = Sync(config)
+            client = Wacli(config, before_recovery=sync.stop, mutation_lock=mutation_lock)
+            queue = Queue(data / "jobs.sqlite", config["start_time"])
+            thread = threading.Thread(target=worker, args=(config, mutation_lock))
+            thread.start()
+            notify(config, {"event": "ready", "pid": os.getpid()})
+            try:
+                while not STOP.is_set():
+                    if not thread.is_alive():
+                        raise RuntimeError("The transcription worker stopped unexpectedly.")
+                    if sync.pairing_needed.exists():
+                        sync.stop()
+                        STOP.wait(30)
+                        continue
+                    try:
+                        client.collect(queue)
+                        sync.start()
+                        client.resolve(queue, time.time())
+                    except Exception as error:
+                        logging.warning("Capture will retry: %s", str(error)[-500:])
+                        sync.start()
+                    STOP.wait(10)
+            finally:
+                STOP.set()
+                sync.stop()
+                thread.join()
+                queue.close()
+    except BlockingIOError:
+        raise SystemExit("Transcriber already running")
 
 
 def main():
