@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -25,14 +26,14 @@ class TelegramDeliveryTests(unittest.TestCase):
     def transcript(self, key, body, completed, message=None):
         path = self.data / f"{key}.txt"
         path.write_text(body, encoding="utf-8")
-        with sqlite3.connect(self.database) as db:
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute("INSERT INTO jobs(key,message,state,output,completed_at) VALUES (?,?,'complete',?,?)",
                        (key, json.dumps(message or {}), str(path), completed))
         return path
 
     def summary(self, key, path, bullets):
         _, digest, _ = read_transcript_body(path, self.data)
-        with sqlite3.connect(self.database) as db:
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute("INSERT INTO summaries(job_key,source_hash,prompt_version,state,bullets,priority,queue_order,updated_at) "
                        "VALUES (?,?,1,'ready',?,0,0,0)", (key, digest, json.dumps(bullets)))
 

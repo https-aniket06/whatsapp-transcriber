@@ -42,7 +42,7 @@ def sanitize_tree(root, replacements):
         for old, new in ordered:
             text = text.replace(old, new)
         path.chmod(path.stat().st_mode | stat.S_IWUSR)
-        path.write_text(text)
+        path.write_bytes(text.encode("utf-8"))
 
 
 def reject_private_paths(root, prefixes):

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import tempfile
@@ -83,11 +84,13 @@ class PairingTests(unittest.TestCase):
                 '{"event":"qr_code","data":{"code":"test-qr-first"}}\n'
                 '{"event":"qr_code","data":{"code":"test-qr-second"}}\n'
                 '{"event":"logged_out"}\n')
-            config.write_text(json.dumps({"wacli": "wacli", "store": str(root / "store"), "qrencode": shutil.which("qrencode")}))
+            qrencode = shutil.which("qrencode")
+            config.write_text(json.dumps({"wacli": "wacli", "store": str(root / "store"), "qrencode": qrencode or "qrencode"}))
             output = io.StringIO()
+            run_patch = patch.object(manage.subprocess, "run", return_value=SimpleNamespace(stdout="\033[7m  \033[0m\n", returncode=0)) if qrencode is None else contextlib.nullcontext()
             with patch.object(manage, "DATA", root), patch.object(manage, "CONFIG", config), \
                  patch.object(manage, "stop"), patch.object(manage.subprocess, "Popen", side_effect=lambda *args, **kwargs: process if args[0][0] == "wacli" else original_popen(*args, **kwargs)), \
-                 patch.object(manage, "prepare_pair"), redirect_stdout(output):
+                 patch.object(manage, "prepare_pair"), run_patch, redirect_stdout(output):
                 try:
                     manage.pair()
                 except SystemExit:

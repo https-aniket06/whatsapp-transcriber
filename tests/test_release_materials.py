@@ -1,5 +1,6 @@
 import os
 import json
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -42,6 +43,7 @@ class ReleaseMaterialsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reject_private_paths(root, ["/Users/private-builder"])
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX executable mode and symlinks")
     def test_archive_preserves_internal_symlinks_and_executable_mode_without_finder_metadata(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "Sample.app"

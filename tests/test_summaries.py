@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -249,7 +250,7 @@ class SummaryTests(unittest.TestCase):
         path = self.output / "legacy.txt"
         path.write_text(HEADER + "A saved original.")
         legacy = self.root / "legacy.sqlite"
-        with sqlite3.connect(legacy) as db:
+        with contextlib.closing(sqlite3.connect(legacy)) as db, db:
             db.executescript("CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE jobs(key TEXT PRIMARY KEY,message TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,next_attempt REAL NOT NULL DEFAULT 0,error TEXT,output TEXT); CREATE TABLE aliases(alias TEXT PRIMARY KEY,target TEXT NOT NULL);")
             db.execute("INSERT INTO metadata VALUES('start_time',?)", (START,))
             db.execute("INSERT INTO jobs(key,message,state,output) VALUES(?,?,'complete',?)", (identity(historical), json.dumps(historical), str(path)))

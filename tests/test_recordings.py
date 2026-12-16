@@ -1,4 +1,5 @@
 import array
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -60,7 +61,7 @@ class RecordingTests(unittest.TestCase):
     def test_call_uses_nearest_whatsapp_call_event_for_name_and_title(self):
         store = self.data / "store"
         store.mkdir()
-        with sqlite3.connect(store / "wacli.db") as db:
+        with contextlib.closing(sqlite3.connect(store / "wacli.db")) as db, db:
             db.execute("CREATE TABLE call_events (call_id TEXT, chat_jid TEXT, chat_name TEXT, sender_name TEXT, media TEXT, event_type TEXT, reason TEXT, duration_secs INTEGER DEFAULT 0, ts INTEGER)")
             start = int(transcriber.timestamp(self.manifest["started_at"]))
             db.executemany("INSERT INTO call_events VALUES (?,?,?,?,?,?,?,0,?)", [
@@ -70,14 +71,14 @@ class RecordingTests(unittest.TestCase):
                 ("c", "3@s.whatsapp.net", "Bob", None, "audio", "offer", None, start + 5)])
         self.config["store"] = str(store)
         self.assertEqual(call_contact(self.config, self.manifest["started_at"]), {"name": "Julien CBD", "media": "video", "jid": "2@s.whatsapp.net"})
-        with sqlite3.connect(store / "wacli.db") as db:
+        with contextlib.closing(sqlite3.connect(store / "wacli.db")) as db, db:
             db.execute("DELETE FROM call_events WHERE event_type='accept'")
         self.assertIsNone(call_contact(self.config, self.manifest["started_at"]))
-        with sqlite3.connect(store / "wacli.db") as db:
+        with contextlib.closing(sqlite3.connect(store / "wacli.db")) as db, db:
             db.execute("INSERT INTO call_events VALUES ('b','2@s.whatsapp.net','Julien CBD',NULL,NULL,'terminate','accepted_elsewhere',0,?)", (start,))
         result = process_recording(self.config, self.identifier, self.processor())
         self.assertIn("] Julien CBD: Call transcript", Path(result["output"]).read_text())
-        with sqlite3.connect(self.data / "jobs.sqlite") as db:
+        with contextlib.closing(sqlite3.connect(self.data / "jobs.sqlite")) as db, db:
             message = json.loads(db.execute("SELECT message FROM jobs").fetchone()[0])
         self.assertEqual(message["contact_jid"], "2@s.whatsapp.net")
         self.assertEqual(display_title(message), "Julien CBD - Video call")
@@ -96,7 +97,7 @@ class RecordingTests(unittest.TestCase):
         self.assertIn("Call transcript", Path(result["output"]).read_text())
         self.assertEqual(process_recording(self.config, self.identifier, processor), result)
         self.assertEqual(processor.segments.call_count, 2)
-        with sqlite3.connect(self.data / "jobs.sqlite") as db:
+        with contextlib.closing(sqlite3.connect(self.data / "jobs.sqlite")) as db, db:
             rows = db.execute("SELECT state,message FROM jobs").fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], "complete")
